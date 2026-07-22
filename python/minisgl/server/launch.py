@@ -50,7 +50,7 @@ def launch_server(run_shell: bool = False) -> None:
 
         from minisgl.tokenizer import tokenize_worker
 
-         # ③ 强制 spawn 模式拉子进程（fork 不兼容 CUDA；force=True 压掉其他库已设的模式）
+        # ③ 强制 spawn 模式拉子进程（fork 不兼容 CUDA；force=True 压掉其他库已设的模式）
         mp.set_start_method("spawn", force=True)
 
         # ④ world_size = TP 并行度 = 拉几个 scheduler 子进程（每 rank 一个）

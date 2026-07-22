@@ -40,6 +40,7 @@ class CacheManager:
         self.prefix_cache.lock_handle(handle, unlock=True)
 
     def allocate_paged(self, reqs: List[Req]) -> None:
+        # 第一步：算需要多少新 page
         needed_pages = 0
         allocation_info: List[Tuple[int, int, int]] = []
         for req in reqs:
@@ -48,6 +49,7 @@ class CacheManager:
             if last_page > first_page:
                 needed_pages += last_page - first_page
                 allocation_info.append((req.table_idx, first_page, last_page))
+
         if needed_pages > 0:
             allocated = self._page_to_token(self._allocate(needed_pages))
             _write_page_table(self.page_table, allocated, allocation_info, self.page_size)
@@ -64,17 +66,25 @@ class CacheManager:
         # [cached_len, new_handle.cached_len)       This part is newly inserted into the prefix cache.
         # [new_handle.cached_len, req.cached_len)   This part is tailing part that can not inserted into the prefix cache.
         #                                           We should free it if the request has finished.
+        # 取出这个请求的 token 序列和对应的物理地址
         insert_ids = req.input_ids[: req.cached_len]
         page_indices = self.page_table[req.table_idx, : req.cached_len]
         old_handle = req.cache_handle
+
+        # 插入 radix tree：树会记住"这串 token 对应这些物理地址"
         cached_len, new_handle = self.prefix_cache.insert_prefix(insert_ids, page_indices)
+        
+        # 释放旧保护（match_req 时锁住的前 2 个 token 的节点）
         # unlock until all operations on handle is done
         self.unlock(old_handle)
         # this part is already in the prefix cache, free it
         self._free(page_indices[old_handle.cached_len : cached_len])
+
         if finished:  # this tail part should be freed
+            # 请求彻底结束：尾巴（decode 生成的部分）也释放
             self._free(page_indices[new_handle.cached_len :])
         else:  # keep the tail part, update the handle
+            # prefill 完成但还要 decode：锁住新节点，防止被驱逐
             req.cache_handle = new_handle
             self.lock(new_handle)
 
@@ -95,25 +105,35 @@ class CacheManager:
         def lazy_free(indices: torch.Tensor) -> None:
             lazy_free_list.append(indices[:: self.page_size])
 
+        # ① 在实例上塞一个"假的 _free"，遮住类上的"真 _free"
         lazy_free_list: List[torch.Tensor] = []
         try:
             self._free = lazy_free
-            yield
+            # lambda 就是匿名函数，等价于：
+            # def fake_free(indices):
+            #     lazy_free_list.append(indices[::self.page_size])
+            #     self._free = fake_free
+
+            yield           # ② with 块内的代码执行
         finally:
-            del self._free
-            self.free_slots = torch.cat([self.free_slots] + lazy_free_list)
+            del self._free  # ③ 删掉实例上的假 _free
+            self.free_slots = torch.cat([self.free_slots] + lazy_free_list) # ④ 一次性合并
 
     def _allocate(self, needed_pages: int) -> torch.Tensor:
         if needed_pages > (free_pages := len(self.free_slots)):
+            # free_slots 不够！向 prefix_cache 要
             evicted = self.prefix_cache.evict((needed_pages - free_pages) * self.page_size)
             self.free_slots = torch.cat([self.free_slots, evicted[:: self.page_size]])
             assert len(self.free_slots) >= needed_pages, "Eviction did not free enough space."
+        
+        # 现在够了，取前 needed_pages 个
         allocated = self.free_slots[:needed_pages]
         self.free_slots = self.free_slots[needed_pages:]
         return allocated
 
     def _free(self, indices: torch.Tensor) -> None:
         if len(indices) > 0:
+            # 真的释放：立刻 cat 到 free_slots（GPU 操作）
             self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
 
     def _page_to_token(self, pages: torch.Tensor) -> torch.Tensor:

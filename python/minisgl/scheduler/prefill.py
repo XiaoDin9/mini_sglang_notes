@@ -19,14 +19,20 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-
+'''
+ChunkedReq（"做了一半的工单"——只记录本轮 prefill 到哪了）
+    ├── input_ids = prompt[:3048]        ← 截断到本轮做完的位置
+    ├── cached_len = 1000                ← 从这里开始算 KV
+    ├── table_idx                        ← 已分配的座位号
+    └── cache_handle                     ← 已分配的 cache 资源
+'''
 class ChunkedReq(Req):
     def append_host(self, next_token: torch.Tensor) -> None:
-        raise NotImplementedError("ChunkedReq should not be sampled")
+        raise NotImplementedError("ChunkedReq should not be sampled")   # 不许采样！
 
     @property
     def can_decode(self) -> bool:
-        return False  # avoid being added to decode manager
+        return False  # avoid being added to decode manager, 不许进 decode 集合！
 
 
 @dataclass
@@ -131,22 +137,27 @@ class PrefillManager:
         adder = PrefillAdder(
             token_budget=prefill_budget,
             reserved_size=self.decode_manager.inflight_tokens,
+            # ↑ 先把 decode 未来要用的显存"扣掉"再给 prefill 分配
+            # = sum(每个 decode 请求还要生成多少 token) + 页对齐浪费
+            # 防止 prefill 把显存吃光，decode 跑几步后没空间存新 KV
             cache_manager=self.cache_manager,
             table_manager=self.table_manager,
         )
         reqs: List[Req] = []
         chunked_list: List[PendingReq] = []
-        for pending_req in self.pending_list:
-            if req := adder.try_add_one(pending_req):
+        for pending_req in self.pending_list:               # 从队头逐个尝试
+            if req := adder.try_add_one(pending_req):       # budget 够吗？显存够吗？
                 pending_req.chunked_req = None
-                if isinstance(req, ChunkedReq):
+                if isinstance(req, ChunkedReq):             # 没做完 → 存书签，下轮继续
                     pending_req.chunked_req = req
                     chunked_list.append(pending_req)
                 reqs.append(req)
             else:
-                break  # We cannot add more requests
+                break  # We cannot add more requests        # 资源用完 → 后面的下轮再来
         if len(reqs) == 0:
             return None
+
+        # 重组队列：没做完的排前面（优先续传），没轮到的排后面
         self.pending_list = chunked_list + self.pending_list[len(reqs) :]
         return Batch(reqs=reqs, phase="prefill")
 

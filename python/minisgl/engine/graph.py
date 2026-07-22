@@ -163,6 +163,8 @@ class GraphRunner:
             if self.can_use_cuda_graph(batch)
             else batch.size
         )
+
+        # padded_reqs = “真实请求 + 占位请求”。它的 size 必定是 2 的幂次。
         batch.padded_reqs = batch.reqs + [self.dummy_req] * (padded_size - batch.size)
 
     # NOTE: This must be called before freeing NCCL resources to prevent program hang

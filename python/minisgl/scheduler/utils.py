@@ -16,7 +16,7 @@ class PendingReq:
     uid: int
     input_ids: torch.Tensor
     sampling_params: SamplingParams
-    chunked_req: ChunkedReq | None = None
+    chunked_req: ChunkedReq | None = None   # ← 上一轮的"书签"（做到哪了）
 
     @property
     def input_len(self) -> int:

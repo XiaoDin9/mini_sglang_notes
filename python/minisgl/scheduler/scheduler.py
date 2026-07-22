@@ -92,30 +92,53 @@ class Scheduler(SchedulerIOMixin):
             or self.prefill_manager.runnable
             or self.decode_manager.runnable
         )
+
+        # ═══ 阶段 0：收消息 ═══
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)
+        # ↑ 纯 CPU（ZMQ recv + Python 处理），不涉及任何 stream
 
+        # ═══ 阶段 1：CPU 组 batch ═══
+        # ↑ 这里面混合了两种操作：
+        #   - 纯 CPU：Python 循环遍历 pending_list、判断 budget、list.pop 分配槽位
+        #   - GPU（scheduler stream）：H2D copy、page_table 写入、free_slots 切片
+        #
+        # 为什么 free_slots/page_table 操作是 GPU 操作？
+        # 因为它们是 device='cuda' 的 tensor——KV cache 住在 GPU 显存上，
+        # attention kernel 执行时要直接查 page_table 找物理地址，
+        # 所以 page_table 必须在 GPU 上，对它的操作自然排进 stream。
         forward_input = self._schedule_next_batch()
         ongoing_data = None
+
         if forward_input is not None:
+            # ═══ 阶段 2：launch forward（异步！CPU 不等 GPU） ═══
             with self.engine_stream_ctx:  # run the batch in the engine's stream
                 self.engine.stream.wait_stream(self.stream)
                 ongoing_data = (forward_input, self._forward(forward_input))
+            # ← CPU 提交完 kernel 就立刻回来，不等 GPU 算完
+            # ↑ _forward 里的 attention / 矩阵乘 / 采样全排在 engine stream
+            #   CPU 只是"下单"，不等 GPU 算完就立刻返回（异步！）
 
-        self._process_last_data(last_data)
-        return ongoing_data
+        # ═══ 阶段 3：处理上一步的结果 ═══
+        # ^^^^^^^^^ 注意！是 last_data，不是 ongoing_data
+        # 此刻 GPU 正在算 ongoing_data 对应的 forward
+        self._process_last_data(last_data)  # ← 是 last_data，不是 ongoing_data！
+        # ↑ 主要是纯 CPU 操作（读 token 值、判结束、发回复）
+        # 此刻 GPU 在后台跑 ongoing_data 的 forward，互不干扰
+
+        return ongoing_data                 # 传给下一轮当 last_data
 
     def normal_loop(self) -> None:
         blocking = not (self.prefill_manager.runnable or self.decode_manager.runnable)
         for msg in self.receive_msg(blocking=blocking):
-            self._process_one_msg(msg)
+            self._process_one_msg(msg)                  # ① 收消息
 
-        forward_input = self._schedule_next_batch()
+        forward_input = self._schedule_next_batch()     # ② 组 batch
         ongoing_data = None
         if forward_input is not None:
             ongoing_data = (forward_input, self._forward(forward_input))
 
-        self._process_last_data(ongoing_data)
+        self._process_last_data(ongoing_data)           # ④ 处理结果
 
     @torch.inference_mode()
     def run_forever(self) -> NoReturn:
@@ -123,12 +146,12 @@ class Scheduler(SchedulerIOMixin):
             with self.engine_stream_ctx:
                 self.engine.stream.wait_stream(self.stream)
                 while True:
-                    self.normal_loop()
+                    self.normal_loop()              # 简单模式：串行
         else:
             assert torch.cuda.current_stream() == self.stream
             data = None
             while True:
-                data = self.overlap_loop(data)
+                data = self.overlap_loop(data)      # 默认模式：流水线
 
     def shutdown(self) -> None:
         torch.cuda.synchronize(self.device)
@@ -137,18 +160,23 @@ class Scheduler(SchedulerIOMixin):
 
     def _process_last_data(self, last_data: ForwardData | None) -> None:
         if last_data is None:
-            return
+            return              # 第一轮冷启动，跳过
 
         batch, (_, next_tokens_cpu, copy_done) = last_data[0].batch, last_data[1]
-        copy_done.synchronize()
+        copy_done.synchronize() # 等 GPU→CPU 的 token 拷贝完成（上一帧的，几乎不等）
         reply: List[DetokenizeMsg] = []
         new_finished_reqs: Set[Req] = set()
-        with self.cache_manager.lazy_free_region():
+
+        with self.cache_manager.lazy_free_region(): # 所有释放操作攒到最后一次性 cat
             for i, req in enumerate(batch.reqs):
+                # ═══ req_A：ChunkedReq，跳过 ═══
                 if isinstance(req, ChunkedReq):
-                    continue
+                    continue                        # 还没 prefill 完，不采样，什么都不做
+
+                # ═══ req_B 和 req_C 走到这里 ═══
                 next_token = next_tokens_cpu[i]
-                req.append_host(next_token.unsqueeze(0))
+                req.append_host(next_token.unsqueeze(0))    # 把新 token 追加到 req.input_ids
+
                 next_token = int(next_token.item())
                 finished = not req.can_decode
                 if not req.sampling_params.ignore_eos:
@@ -157,14 +185,27 @@ class Scheduler(SchedulerIOMixin):
 
                 # NOTE: overlap scheduling may make the request freed twice, skip second free
                 if finished and req not in self.finished_reqs:
-                    self.decode_manager.remove_req(req)
+                    # ═══ req_C：生成了 EOS，请求结束 ═══
+                    self.decode_manager.remove_req(req)     # 从 running set 踢出
                     self._free_req_resources(req)
                     new_finished_reqs.add(req)
+                    # → table_manager.free(req.table_idx)  # 归还行号
+                    # → cache_manager.cache_req(req, finished=True)
+                    # → KV 入 radix tree，unlock，释放尾部 page
                 elif batch.is_prefill:  # for prefill, non-chunk req, cache the prefix
+                    # ═══ req_B：刚 prefill 完，还要继续 decode ═══
+                    # batch.is_prefill = 这个 batch 的 phase 是 "prefill"
+                    # 能走到这里 = 没结束 + 不是 ChunkedReq（上面已经 continue 了）
+                    # → 唯一可能：最后一轮 prefill 返回的正常 Req，刚完成了 prefill
                     self.cache_manager.cache_req(req, finished=False)
+                    # → prompt 的 KV 入 radix tree 供后续请求复用
+                    # → lock 新节点，防止被驱逐
+                    #（decode batch 不会走到这里——decode 请求的 KV 在 prefill
+                    # 完成时就入树了，decode 每步只追加 1 个 token，不需要重复入树）
 
+        # with 退出：lazy_free_region 一次性 cat 所有延迟释放的 page
         self.finished_reqs = new_finished_reqs
-        self.send_result(reply)
+        self.send_result(reply)                 # 把 token 送给 detokenizer → 用户看到文字
 
     def _process_one_msg(self, msg: BaseBackendMsg) -> None:
         if isinstance(msg, BatchBackendMsg):

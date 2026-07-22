@@ -12,12 +12,13 @@ if TYPE_CHECKING:
     from minisgl.moe import BaseMoeBackend
 
 
+# logits → ÷ temperature → softmax → top_k 截断 → top_p 截断 → 随机抽样 → next_token
 @dataclass
 class SamplingParams:
-    temperature: float = 0.0
-    top_k: int = -1
-    top_p: float = 1.0
-    ignore_eos: bool = False
+    temperature: float = 0.0    # 默认贪心, 控制”选择的随机性”
+    top_k: int = -1             # -1 = 不截断, softmax 之后只保留概率最高的 k 个 token，其他全部排除
+    top_p: float = 1.0          # 按概率从大到小排列 token，取前面累计概率刚超过 p 的那些 token
+    ignore_eos: bool = False    # 是否忽略 EOS（End of Sequence）token
     max_tokens: int = 1024
 
     @property
@@ -27,17 +28,20 @@ class SamplingParams:
 
 @dataclass(eq=False)
 class Req:
-    input_ids: torch.Tensor  # cpu tensor
-    table_idx: int
-    cached_len: int
-    output_len: int
-    uid: int
+    input_ids: torch.Tensor         # CPU tensor，prompt 的 token 序列
+    table_idx: int                  # 在 page_table 里的行号（KV 存储的"门牌号"）
+    cached_len: int                 # Radix Cache 前缀命中了多少（白捡的 KV）
+    output_len: int                 # 最多还能生成多少 token（= max_tokens）
+    uid: int                        # 唯一标识，和 HTTP 请求一一对应
     sampling_params: SamplingParams
-    cache_handle: BaseCacheHandle
+    cache_handle: BaseCacheHandle   # Radix Cache 的句柄
 
     def __post_init__(self) -> None:
         assert self.input_ids.is_cpu
+
+        # 当前序列总长度（初始 = prompt 长度）
         self.device_len = len(self.input_ids)
+        # 生命周期内最大序列长度
         self.max_device_len = len(self.input_ids) + self.output_len
         assert 0 <= self.cached_len < self.device_len <= self.max_device_len
 
@@ -50,8 +54,8 @@ class Req:
         return self.device_len - self.cached_len
 
     def complete_one(self) -> None:
-        self.cached_len = self.device_len
-        self.device_len += 1
+        self.cached_len = self.device_len       # "刚算完的 KV 确认入账"
+        self.device_len += 1                    # "序列又长了一个"
 
     def append_host(self, next_token: torch.Tensor) -> None:
         self.input_ids = torch.cat([self.input_ids, next_token])
@@ -70,13 +74,13 @@ class Req:
 
 @dataclass
 class Batch:
-    reqs: List[Req]
-    phase: Literal["prefill", "decode"]
+    reqs: List[Req]                                         # 这一批里有哪些请求
+    phase: Literal["prefill", "decode"]                     # 这批是做 prefill 还是 decode
     # these fields should be set by scheduler
-    input_ids: torch.Tensor = field(init=False)
-    positions: torch.Tensor = field(init=False)
-    out_loc: torch.Tensor = field(init=False)
-    padded_reqs: List[Req] = field(init=False)
+    input_ids: torch.Tensor = field(init=False)             # 所有请求的 token 拼接在一起
+    positions: torch.Tensor = field(init=False)             # 每个 token 的位置编码
+    out_loc: torch.Tensor = field(init=False)               # KV 写到 cache 的哪些 slot
+    padded_reqs: List[Req] = field(init=False)              # CUDA Graph 补齐用（下面详解）
     # this field should be set by attention backend
     attn_metadata: BaseAttnMetadata = field(init=False)
 
@@ -99,13 +103,13 @@ class Batch:
 
 @dataclass
 class Context:
-    page_size: int
+    page_size: int                                          # 页大小（KV cache 管理的最小单位）
     # NOTE: this table always treat page_size = 1
-    page_table: torch.Tensor = field(init=False)
-    attn_backend: BaseAttnBackend = field(init=False)
+    page_table: torch.Tensor = field(init=False)            # 虚拟→物理页映射表
+    attn_backend: BaseAttnBackend = field(init=False)       # attention 计算后端（FA2/FlashInfer/TRT-LLM）
     moe_backend: BaseMoeBackend = field(init=False)
-    kv_cache: BaseKVCachePool = field(init=False)
-    _batch: Batch | None = field(default=None, init=False)
+    kv_cache: BaseKVCachePool = field(init=False)           # KV cache 物理内存池
+    _batch: Batch | None = field(default=None, init=False)  # 当前正在算的 batch
 
     @property
     def batch(self) -> Batch:

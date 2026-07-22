@@ -23,7 +23,7 @@ class BatchFrontendMsg(BaseFrontendMsg):
 
 
 @dataclass
-class UserReply(BaseFrontendMsg):
+class UserReply(BaseFrontendMsg):       # Detokenizer → API Server
     uid: int
-    incremental_output: str
+    incremental_output: str             # 增量解出来的字符串
     finished: bool

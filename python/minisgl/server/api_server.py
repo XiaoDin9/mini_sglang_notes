@@ -113,11 +113,11 @@ class FrontendManager:
         self.event_map[uid] = asyncio.Event()
         return uid
 
-    async def listen(self):
+    async def listen(self):                         # ← 唯一的 PULL 消费者
         while True:
             msg = await self.recv_tokenizer.get()
             for msg in _unwrap_msg(msg):
-                if msg.uid not in self.ack_map:
+                if msg.uid not in self.ack_map:     # ← 请求已 abort / 超时，丢弃
                     continue
                 self.ack_map[msg.uid].append(msg)
                 self.event_map[msg.uid].set()
@@ -135,7 +135,7 @@ class FrontendManager:
         event = self.event_map[uid]
 
         while True:
-            await event.wait()
+            await event.wait()                      # ← 睡着等 listener 唤醒
             event.clear()
 
             pending = self.ack_map[uid]
@@ -428,25 +428,25 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], None], run_sh
     port = config.server_port
 
     assert _GLOBAL_STATE is None, "Global state is already initialized"
-    _GLOBAL_STATE = FrontendManager(
+    _GLOBAL_STATE = FrontendManager(                # ① 先创建 manager & bind ZMQ
         config=config,
         recv_tokenizer=ZmqAsyncPullQueue(
             config.zmq_frontend_addr,
-            create=True,
+            create=True,                            # ← ipc_3 的 bind 方
             decoder=BaseFrontendMsg.decoder,
         ),
         send_tokenizer=ZmqAsyncPushQueue(
             config.zmq_tokenizer_addr,
-            create=config.frontend_create_tokenizer_link,
+            create=config.frontend_create_tokenizer_link,   # ← 只有 num_tokenizer > 0 时才 bind
             encoder=BaseTokenizerMsg.encoder,
         ),
     )
 
     # start the backend here
-    start_backend()
+    start_backend()             # ② 再 spawn schedulers + tokenizers
 
     logger.info(f"API server is ready to serve on {host}:{port}")
     if not run_shell:
-        uvicorn.run(app, host=host, port=port)
+        uvicorn.run(app, host=host, port=port)      # ③ 最后开 HTTP
     else:
         asyncio.run(shell())

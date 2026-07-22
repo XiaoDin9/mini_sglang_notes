@@ -15,7 +15,7 @@ class TableManager:
         return len(self._free_slots)
 
     def allocate(self) -> int:
-        return self._free_slots.pop()
+        return self._free_slots.pop()       # 取一个号
 
     def free(self, slot: int) -> None:
-        self._free_slots.append(slot)
+        self._free_slots.append(slot)       # 还回去

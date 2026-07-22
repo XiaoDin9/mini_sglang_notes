@@ -82,7 +82,7 @@ def tokenize_worker(
                 )
                 if len(batch_output.data) == 1:
                     batch_output = batch_output.data[0]
-                send_frontend.put(batch_output)
+                send_frontend.put(batch_output)                     # → api_server 做 SSE 推流
 
             if len(tokenize_msg) > 0:
                 tensors = tokenize_manager.tokenize(tokenize_msg)
@@ -98,7 +98,7 @@ def tokenize_worker(
                 )
                 if len(batch_output.data) == 1:
                     batch_output = batch_output.data[0]
-                send_backend.put(batch_output)
+                send_backend.put(batch_output)                      # → scheduler 送入推理
             if len(abort_msg) > 0:
                 batch_output = BatchBackendMsg(
                     data=[AbortBackendMsg(uid=msg.uid) for msg in abort_msg]

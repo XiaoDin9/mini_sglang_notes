@@ -25,16 +25,16 @@ class BatchTokenizerMsg(BaseTokenizerMsg):
 
 
 @dataclass
-class DetokenizeMsg(BaseTokenizerMsg):
+class DetokenizeMsg(BaseTokenizerMsg):      # Scheduler → Detokenizer
     uid: int
-    next_token: int
+    next_token: int                         # 刚算出来的下一个 token
     finished: bool
 
 
 @dataclass
-class TokenizeMsg(BaseTokenizerMsg):
+class TokenizeMsg(BaseTokenizerMsg):        # API Server → Tokenizer
     uid: int
-    text: str | List[Dict[str, str]]
+    text: str | List[Dict[str, str]]        # 纯文本或 chat messages
     sampling_params: SamplingParams
 
 

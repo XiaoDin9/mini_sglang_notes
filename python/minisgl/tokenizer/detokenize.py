@@ -41,23 +41,23 @@ def find_printable_text(text: str):
         return text
     # If the last token is a CJK character, we print the characters.
     elif len(text) > 0 and _is_chinese_char(ord(text[-1])):
-        return text
+        return text                         # CJK：出现一个字就发一个字
     # Otherwise if the penultimate token is a CJK character, we print the characters except for the last one.
     elif len(text) > 1 and _is_chinese_char(ord(text[-2])):
         return text[:-1]
     # Otherwise, prints until the last space char (simple heuristic to avoid printing incomplete words,
     # which may change with the subsequent token -- there are probably smarter ways to do this!)
     else:
-        return text[: text.rfind(" ") + 1]
+        return text[: text.rfind(" ") + 1]  # 英文：只发到上一个空格
 
 
 @dataclass
 class DecodeStatus:
-    decoded_ids: List[int]
-    decoded_str: str
-    read_offset: int  # length of read ids
-    surr_offset: int  # length of surr ids
-    sent_offset: int  # length of sent out string
+    decoded_ids: List[int]      # 这条请求到目前为止生成的所有 token id                          
+    decoded_str: str            # 到目前为止确认的完整字符串
+    read_offset: int            # "上次成功解码到哪个 token"（token 维度的下标）
+    surr_offset: int            # "哪些 token 的解码结果已经不可能再变了"（token 维度）
+    sent_offset: int            # "已经发给用户多少个字符了"（字符串维度）
 
 
 class DetokenizeManager:

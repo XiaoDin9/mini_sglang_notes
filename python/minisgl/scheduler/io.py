@@ -101,7 +101,7 @@ class SchedulerIOMixin:
         while not self._recv_from_tokenizer.empty():
             pending_raw_msgs.append(self._recv_from_tokenizer.get_raw())
 
-         # ④ 先通过 NCCL/gloo barrier 广播“这一批有几条消息”
+        # ④ 先通过 NCCL/gloo barrier 广播“这一批有几条消息”
         # broadcast the number of raw messages to all ranks
         src_tensor = torch.tensor(len(pending_raw_msgs))
         self.tp_cpu_group.broadcast(src_tensor, root=0).wait()
