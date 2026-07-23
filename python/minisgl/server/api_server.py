@@ -103,7 +103,10 @@ class FrontendManager:
     recv_tokenizer: ZmqAsyncPullQueue[BaseFrontendMsg]
     uid_counter: int = 0
     initialized: bool = False
+
+    # key: uid, value: list user reply
     ack_map: Dict[int, List[UserReply]] = field(default_factory=dict)
+    # key: uid, value: asyncio event object
     event_map: Dict[int, asyncio.Event] = field(default_factory=dict)
 
     def new_user(self) -> int:
@@ -124,6 +127,8 @@ class FrontendManager:
 
     def _create_listener_once(self):
         if not self.initialized:
+            # create_task() 的核心作用就是：把协程变成一个由 Event Loop 独立调度的 Task，
+            # 使当前协程不用立刻等待它完成。
             asyncio.create_task(self.listen())
             self.initialized = True
 
@@ -150,6 +155,7 @@ class FrontendManager:
         del self.event_map[uid]
 
     async def stream_generate(self, uid: int):
+        # 就可以不断获取 ACK。wait_for_ack(uid) 返回一个 "异步生成器对象"
         async for ack in self.wait_for_ack(uid):
             yield f"data: {ack.incremental_output}\n".encode()
             if ack.finished:
@@ -221,10 +227,22 @@ async def lifespan(_: FastAPI):
     if _GLOBAL_STATE is not None:
         _GLOBAL_STATE.shutdown()
 
-
+'''
+HTTP 请求
+    │
+    ▼
+请求方法 + URL
+    │
+    ▼
+FastAPI 路由表
+    │
+    ▼
+找到对应 Python 函数
+'''
+# 创建一个 Web 应用对象
 app = FastAPI(title="MiniSGL API Server", version="0.0.1", lifespan=lifespan)
 
-
+# 当客户端发送 POST /generate 请求时，执行 generate() 函数 <--- POST http://localhost:30000/generate (客户端做)
 @app.post("/generate")
 async def generate(req: GenerateRequest, request: Request):
     logger.debug("Received generate request %s", req)
@@ -246,12 +264,13 @@ async def generate(req: GenerateRequest, request: Request):
         media_type="text/event-stream",
     )
 
-
+# /v1 这个路径支持多个 HTTP 方法。
+# Get (获取数据), POST (提交数据), HEAD (和 GET 类似，只返回 HTTP Header, 不返回 Body)， OPTIONS (询问服务器支持哪些 HTTP 方法)
 @app.api_route("/v1", methods=["GET", "POST", "HEAD", "OPTIONS"])
 async def v1_root():
     return {"status": "ok"}
 
-
+# 客服端按照 OpenAI API 格式开发，实现这个接口，兼容现有客户端
 @app.post("/v1/chat/completions")
 async def v1_completions(req: OpenAICompletionRequest, request: Request):
     state = get_global_state()
@@ -309,7 +328,7 @@ async def v1_completions(req: OpenAICompletionRequest, request: Request):
         },
     }
 
-
+# 查询当前服务加载了哪些模型。
 @app.get("/v1/models")
 async def available_models():
     state = get_global_state()
@@ -447,6 +466,38 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], None], run_sh
 
     logger.info(f"API server is ready to serve on {host}:{port}")
     if not run_shell:
+        # 启动一个 Web 服务器，把这个应用跑起来
         uvicorn.run(app, host=host, port=port)      # ③ 最后开 HTTP
     else:
         asyncio.run(shell())
+
+'''
+┌───────────────────────────────┐
+│          Client               │
+│ curl / Python / vLLM Client   │
+└───────────────┬───────────────┘
+                │ HTTP Request
+                ▼
+┌───────────────────────────────┐
+│          Uvicorn              │
+│      ASGI Web Server          │
+│                               │
+│  host: 0.0.0.0                │
+│  port: 8000                   │
+│                               │
+│  监听 TCP、处理 HTTP           │
+└───────────────┬───────────────┘
+                │ ASGI Interface
+                ▼
+┌───────────────────────────────┐
+│          FastAPI              │
+│             app               │
+│                               │
+│  /v1/chat/completions         │
+│  /health                      │
+│  /generate                    │
+└───────────────┬───────────────┘
+                │
+                ▼
+          业务处理函数
+'''

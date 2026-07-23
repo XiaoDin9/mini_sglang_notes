@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 # logits → ÷ temperature → softmax → top_k 截断 → top_p 截断 → 随机抽样 → next_token
 @dataclass
 class SamplingParams:
-    temperature: float = 0.0    # 默认贪心, 控制”选择的随机性”
+    temperature: float = 0.0    # 默认贪心, 控制 ”选择的随机性”
     top_k: int = -1             # -1 = 不截断, softmax 之后只保留概率最高的 k 个 token，其他全部排除
     top_p: float = 1.0          # 按概率从大到小排列 token，取前面累计概率刚超过 p 的那些 token
     ignore_eos: bool = False    # 是否忽略 EOS（End of Sequence）token
@@ -26,6 +26,7 @@ class SamplingParams:
         return (self.temperature <= 0.0 or self.top_k == 1) and self.top_p == 1.0
 
 
+# Req 是单个请求在调度器中的核心表示
 @dataclass(eq=False)
 class Req:
     input_ids: torch.Tensor         # CPU tensor，prompt 的 token 序列
@@ -72,6 +73,7 @@ class Req:
         )
 
 
+# Batch 是一次 forward pass 的输入打包。phase 字段区分 prefill 和 decode 两种计算模式
 @dataclass
 class Batch:
     reqs: List[Req]                                         # 这一批里有哪些请求
@@ -82,7 +84,7 @@ class Batch:
     out_loc: torch.Tensor = field(init=False)               # KV 写到 cache 的哪些 slot
     padded_reqs: List[Req] = field(init=False)              # CUDA Graph 补齐用（下面详解）
     # this field should be set by attention backend
-    attn_metadata: BaseAttnMetadata = field(init=False)
+    attn_metadata: BaseAttnMetadata = field(init=False)     # 由 attention backend 填充
 
     @property
     def is_prefill(self) -> bool:
@@ -125,7 +127,7 @@ class Context:
         finally:
             self._batch = None
 
-
+# 全局变量
 _GLOBAL_CTX: Context | None = None
 
 

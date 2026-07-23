@@ -32,7 +32,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
         except KeyboardInterrupt:
             logger = init_logger(__name__)
             if args.tp_info.is_primary():
-                print()  # for a clean newline after ^C
+                print()  # for a clean newline after
                 logger.info("Scheduler exiting gracefully...")
             scheduler.shutdown()
 
