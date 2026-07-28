@@ -11,24 +11,31 @@ from minisgl.utils import div_ceil
 if TYPE_CHECKING:
     from .utils import PendingReq
 
-
+'''
+    * page_table 的形状: [num_requests, max_tokens]
+'''
 class CacheManager:
     def __init__(self, num_pages: int, page_size: int, page_table: torch.Tensor, type: str):
         # The `_free_slots` follows a page-aligned manner. For example, if page_size = 2,
         # the `_free_slots` may look like [0, 2, 4, 6, ...], and each slot represents a page.
         device = page_table.device
+
+        # 存 “页起始地址” 而不是 “页号”
         self.free_slots = torch.arange(num_pages, dtype=torch.int32, device=device) * page_size
-        self.prefix_cache = create_prefix_cache(device=device, type=type)
+        self.prefix_cache = create_prefix_cache(device=device, type=type)       # radix tree
         self.device = device
         self.num_pages = num_pages
         self.page_table = page_table
         self.page_size = page_size
 
+    # 计算当前 req 前缀命中的 token 数量
     def match_req(self, req: PendingReq) -> MatchResult:
         input_len = req.input_len
         assert input_len > 0, "Input length must be greater than 0."
         return self.prefix_cache.match_prefix(req.input_ids[: input_len - 1])
 
+    # 可用量 = 完全空闲的 slot + prefix cache 里可驱逐的节点。
+    # 两部分都能拿来给新请求用——空闲的直接用，可驱逐的需要时驱逐后再用。
     @property
     def available_size(self) -> int:
         return self.prefix_cache.size_info.evictable_size + len(self.free_slots) * self.page_size
@@ -42,7 +49,8 @@ class CacheManager:
     def allocate_paged(self, reqs: List[Req]) -> None:
         # 第一步：算需要多少新 page
         needed_pages = 0
-        allocation_info: List[Tuple[int, int, int]] = []
+        allocation_info: List[Tuple[int, int, int]] = []    # （req.table_idx, first_page, last_page）
+
         for req in reqs:
             first_page = div_ceil(req.cached_len, self.page_size)
             last_page = div_ceil(req.device_len, self.page_size)
@@ -54,6 +62,8 @@ class CacheManager:
             allocated = self._page_to_token(self._allocate(needed_pages))
             _write_page_table(self.page_table, allocated, allocation_info, self.page_size)
 
+    # lock 防止“正在用的 KV 被驱逐
+    # unlock 节点变成 "可驱逐但不立即释放",留给后续请求 ”白捡“ 复用，只有显存真不够时 evict 才动手回收
     def cache_req(self, req: Req, *, finished: bool) -> None:
         # ==================================== valid cache region ====================================
         # [0, req.cached_len)                       This part is valid for attention kernel read/write.
@@ -67,8 +77,8 @@ class CacheManager:
         # [new_handle.cached_len, req.cached_len)   This part is tailing part that can not inserted into the prefix cache.
         #                                           We should free it if the request has finished.
         # 取出这个请求的 token 序列和对应的物理地址
-        insert_ids = req.input_ids[: req.cached_len]
-        page_indices = self.page_table[req.table_idx, : req.cached_len]
+        insert_ids = req.input_ids[: req.cached_len]                        # [10, 20, 30, 40, 50]
+        page_indices = self.page_table[req.table_idx, : req.cached_len]     # [s0, s1, s2, s3, s4]
         old_handle = req.cache_handle
 
         # 插入 radix tree：树会记住"这串 token 对应这些物理地址"
@@ -109,16 +119,12 @@ class CacheManager:
         lazy_free_list: List[torch.Tensor] = []
         try:
             self._free = lazy_free
-            # lambda 就是匿名函数，等价于：
-            # def fake_free(indices):
-            #     lazy_free_list.append(indices[::self.page_size])
-            #     self._free = fake_free
-
             yield           # ② with 块内的代码执行
         finally:
             del self._free  # ③ 删掉实例上的假 _free
             self.free_slots = torch.cat([self.free_slots] + lazy_free_list) # ④ 一次性合并
 
+    # 分配 needed_pages 个page
     def _allocate(self, needed_pages: int) -> torch.Tensor:
         if needed_pages > (free_pages := len(self.free_slots)):
             # free_slots 不够！向 prefix_cache 要
@@ -131,19 +137,29 @@ class CacheManager:
         self.free_slots = self.free_slots[needed_pages:]
         return allocated
 
+    # 释放 page
     def _free(self, indices: torch.Tensor) -> None:
         if len(indices) > 0:
-            # 真的释放：立刻 cat 到 free_slots（GPU 操作）
+            # 真的释放：立刻 cat 到 free_slots（GPU 操作
+            # indices[start:end:step] 切片操作， eg: [0 1 2 3 4 5 6 7 8 9] => [0, 2, 4, 6, 8]
             self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
 
+    # 展开成 token 级地址, eg: pages: [0, 2, 4] 每个 + offset [0, 1] -> [0, 1, 2, 3, 4, 5]
     def _page_to_token(self, pages: torch.Tensor) -> torch.Tensor:
         if self.page_size == 1:
             return pages
+        
         # [X * page_size] -> [X * page_size, ..., X * page_size + page_size - 1]
         offsets = torch.arange(self.page_size, device=self.device, dtype=torch.int32)
         return (pages.unsqueeze(1) + offsets).flatten()
 
 
+'''
+eg: 5 个 token, 分配了 3 个页
+allocated: [0, 1, 2, 3, 4, 5]
+allocation_info: [(0, 0, 3)]
+page_size = 2
+'''
 def _write_page_table(
     page_table: torch.Tensor,
     allocated: torch.Tensor,
@@ -151,16 +167,27 @@ def _write_page_table(
     page_size: int,
 ) -> None:
     needed_tokens = len(allocated)
-    table_idx_host = torch.empty(needed_tokens, dtype=torch.int64, pin_memory=True)
+
+    # CPU 内存, Pinned Host Memory (页锁定内存), CPU RAM
+    table_idx_host = torch.empty(needed_tokens, dtype=torch.int64, pin_memory=True)     # pin_memory
     positions_host = torch.empty(needed_tokens, dtype=torch.int64, pin_memory=True)
     offset = 0
+
     for table_idx, first_page, last_page in allocation_info:
-        first_pos, last_pos = first_page * page_size, last_page * page_size
+        first_pos, last_pos = first_page * page_size, last_page * page_size              # 0, 6
         length = last_pos - first_pos
-        table_idx_host[offset : offset + length].fill_(table_idx)
-        torch.arange(first_pos, last_pos, out=positions_host[offset : offset + length])
+        table_idx_host[offset : offset + length].fill_(table_idx)                        # table_idx_host[0:0+6].fill_(0)，即: [0, 0, 0, 0, 0, 0]
+        torch.arange(first_pos, last_pos, out=positions_host[offset : offset + length])  # positions_host[0:0+6] = [first_pos, ... , last_pos)
         offset += length
+
     assert offset == needed_tokens, "Mismatch in allocated tokens and filled tokens."
+
+    # 1. 把 CPU 生成的索引搬到 GPU
+    # .to(device, non_blocking=True), CPU pinned memory -> DMA异步拷贝 -> GPU (提高 HOST 到 DEVICE 的性能)
     table_idxs = table_idx_host.to(page_table.device, non_blocking=True)
     offsets = positions_host.to(page_table.device, non_blocking=True)
+
+    # 2. 使用 GPU 索引批量更新 page_table
+    # 等价于: page_table[0, 0] = 0, page_table[0, 1] = 1,...., page_table[0, 5] = 5;
+    # 即: page_table[table_idx, 0:6] = [0, 1, 2, 3, 4, 5]
     page_table[table_idxs, offsets] = allocated

@@ -67,9 +67,11 @@ class DetokenizeManager:
         self.tokenizer = tokenizer
         self.eos_token_id = self.tokenizer.eos_token_id
 
+    # 假设模型正在生成 "Hello 你", 依次吐出 4 个token (A/B/C/D)
     def detokenize(self, msgs: List[DetokenizeMsg]) -> List[str]:
-        read_ids: List[List[int]] = []
-        surr_ids: List[List[int]] = []
+        read_ids: List[List[int]] = []          # 保存 “观察区 + 新增区” 的token （一批请求）
+        surr_ids: List[List[int]] = []          # 保存 “观察区” 的token （一批请求）
+
         for msg in msgs:
             if msg.uid not in self.decode_map:
                 self.decode_map[msg.uid] = DecodeStatus(
@@ -79,19 +81,24 @@ class DetokenizeManager:
                     surr_offset=0,
                     sent_offset=0,
                 )
+            
             s = self.decode_map[msg.uid]
             if not (msg.finished and msg.next_token == self.eos_token_id):
                 s.decoded_ids.append(msg.next_token)
+
             read_ids.append(s.decoded_ids[s.surr_offset :])
             surr_ids.append(s.decoded_ids[s.surr_offset : s.read_offset])
 
+        # 把 "观察区 + 新增区" 一起解码 （一批请求）
         read_texts = self.tokenizer.batch_decode(read_ids)
+        # 把 ”观察区" 单独解码 （一批请求）
         surr_texts = self.tokenizer.batch_decode(surr_ids)
 
         incremental_strs: List[str] = []
         for msg, read_str, surr_str in zip(msgs, read_texts, surr_texts, strict=True):
             s = self.decode_map[msg.uid]
-            new_text = read_str[len(surr_str) :]
+            new_text = read_str[len(surr_str) :]         # 差值 = 因为新的 token 加入而真正多出来的文字
+
             # Streaming chunk: update the decode status
             if len(new_text) > 0 and not new_text.endswith("�"):
                 output_str = s.decoded_str + new_text
@@ -100,7 +107,7 @@ class DetokenizeManager:
                 s.read_offset = len(s.decoded_ids)
             else:
                 new_text = find_printable_text(new_text)
-                output_str = s.decoded_str + new_text
+                outupt_str = s.decoded_str + new_text
 
             incremental_output = output_str[s.sent_offset :]
             s.sent_offset = len(output_str)

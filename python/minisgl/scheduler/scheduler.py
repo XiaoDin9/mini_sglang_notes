@@ -28,8 +28,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# 定义了一个类型别名，Indice2D 表示一个包含两个 torch.Tensor 的 Tuple
 Indice2D: TypeAlias = Tuple[torch.Tensor, torch.Tensor]
-
 
 # For overlap scheduling, we also need to cache some other data to avoid IMA
 class ForwardInput(NamedTuple):
@@ -128,7 +128,9 @@ class Scheduler(SchedulerIOMixin):
 
         return ongoing_data                 # 传给下一轮当 last_data
 
+    # CPU 组完batch -> GPU 跑 forward -> CPU 干等 GPU 算完 -> 再处理结果
     def normal_loop(self) -> None:
+        # 如果 prefill/decode manager 都没运行时，就阻塞消息
         blocking = not (self.prefill_manager.runnable or self.decode_manager.runnable)
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)                  # ① 收消息
@@ -140,6 +142,7 @@ class Scheduler(SchedulerIOMixin):
 
         self._process_last_data(ongoing_data)           # ④ 处理结果
 
+    # 收消息 -> 组 Batch -> GPU forward -> 处理结果
     @torch.inference_mode()
     def run_forever(self) -> NoReturn:
         if ENV.DISABLE_OVERLAP_SCHEDULING:
@@ -158,12 +161,14 @@ class Scheduler(SchedulerIOMixin):
         self.sync_all_ranks()
         self.engine.shutdown()
 
+    # eg: req_A: (chunkedReq，还没做完), req_B (正常 Req, 刚 prefill 完), req_C (正常 Req, decode中且本轮生成了 EOS)
     def _process_last_data(self, last_data: ForwardData | None) -> None:
         if last_data is None:
-            return              # 第一轮冷启动，跳过
+            return                                  # 第一轮冷启动，跳过
 
         batch, (_, next_tokens_cpu, copy_done) = last_data[0].batch, last_data[1]
-        copy_done.synchronize() # 等 GPU→CPU 的 token 拷贝完成（上一帧的，几乎不等）
+        copy_done.synchronize()                     # 等 GPU → CPU 的 token 拷贝完成（上一帧的，几乎不等）
+
         reply: List[DetokenizeMsg] = []
         new_finished_reqs: Set[Req] = set()
 
@@ -179,8 +184,10 @@ class Scheduler(SchedulerIOMixin):
 
                 next_token = int(next_token.item())
                 finished = not req.can_decode
+
                 if not req.sampling_params.ignore_eos:
                     finished |= next_token == self.eos_token_id
+
                 reply.append(DetokenizeMsg(uid=req.uid, next_token=next_token, finished=finished))
 
                 # NOTE: overlap scheduling may make the request freed twice, skip second free
@@ -217,6 +224,7 @@ class Scheduler(SchedulerIOMixin):
             logger.debug_rank0("Received user msg: %s", msg)
             input_len, max_seq_len = len(msg.input_ids), self.engine.max_seq_len
             max_output_len = max_seq_len - input_len
+
             if max_output_len <= 0:
                 return logger.warning_rank0(
                     f"Input sequence length {input_len} exceeds {max_seq_len}, "
@@ -227,6 +235,7 @@ class Scheduler(SchedulerIOMixin):
                 logger.warning_rank0(
                     f"Adjust max_tokens to {max_output_len} for request {msg.uid}."
                 )
+
             self.prefill_manager.add_one_req(msg)
         elif isinstance(msg, AbortBackendMsg):
             logger.debug_rank0("Aborting request %d", msg.uid)
@@ -234,7 +243,7 @@ class Scheduler(SchedulerIOMixin):
             req_to_free = req_to_free or self.decode_manager.abort_req(msg.uid)
             if req_to_free is not None:
                 self._free_req_resources(req_to_free)
-        else:
+        else: 
             logger.error(f"Unknown message type: {type(msg)}")
             raise NotImplementedError
 
@@ -246,8 +255,8 @@ class Scheduler(SchedulerIOMixin):
         self.engine.graph_runner.pad_batch(batch)
         self.cache_manager.allocate_paged(batch.reqs)
         batch.positions = _make_positions(batch, self.device)
-        input_mapping = _make_input_tuple(batch, self.device)
-        write_mapping = _make_write_tuple(batch, self.device)
+        input_mapping = _make_input_tuple(batch, self.device)       # (token_mapping, positions)
+        write_mapping = _make_write_tuple(batch, self.device)       # (req_mapping, seq_lens or -1)
         batch.out_loc = self.engine.page_table[input_mapping]
         self.engine.attn_backend.prepare_metadata(batch)
         return ForwardInput(
@@ -258,6 +267,7 @@ class Scheduler(SchedulerIOMixin):
         )
 
     def _schedule_next_batch(self) -> ForwardInput | None:
+        # 一个 or 短路决定了优先级：prefill 先，decode 兜底 - 用户最敏感  TTFT
         # TODO: support other policies: e.g. DECODE first
         batch = (
             self.prefill_manager.schedule_next_batch(self.prefill_budget)
@@ -268,14 +278,50 @@ class Scheduler(SchedulerIOMixin):
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
         batch.input_ids = self.token_pool[input_mapping]
+
+        # GPU 计算 （黑盒）
         forward_output = self.engine.forward_batch(batch, sample_args)
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
+
+        # 把请求送进 decode 集合，filter_reqs: 就是 prefill -> decode 的交接口
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
 
-
+'''
+  Batch
+                           │
+          ┌────────────────┼────────────────┐
+          │                │                │
+          ▼                ▼                ▼
+     Req A              Req B              Req C
+   table_idx=0        table_idx=1        table_idx=2
+   cached_len=2       cached_len=0       ...
+   device_len=5       device_len=3
+   extend_len=3       extend_len=3
+          │                │
+          └────────────────┼────────────────┘
+                           │
+                           ▼
+                 ┌───────────────────┐
+                 │ ① _make_positions │
+                 └───────────────────┘
+                           │
+        ┌──────────────────┴──────────────────┐
+        │                                     │
+        ▼                                     ▼
+Req A: arange(2, 5)                    Req B: arange(0, 3)
+        │                                     │
+        ▼                                     ▼
+      [2,3,4]                               [0,1,2]
+        └─────────────────┬──────────────────┘
+                          ▼
+               batch.positions
+                [2,3,4,0,1,2]
+'''
 def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
+    # prefill - req.extend_len >= 1, decode - req.extend_len == 1
     needed_size = sum(r.extend_len for r in batch.padded_reqs)
+    # 创建数组 [?, ?, ..., ?]，包含 needed_size 个元素
     indices_host = torch.empty(needed_size, dtype=torch.int32, pin_memory=True)
     offset = 0
     for req in batch.padded_reqs:
@@ -290,6 +336,44 @@ def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
     return indices_host.to(device, non_blocking=True)
 
 
+'''
+                batch.positions
+                [2,3,4,0,1,2]
+                          │
+                          │
+                          │
+                          ▼
+              ┌──────────────────────┐
+              │ ② _make_input_tuple  │
+              └──────────────────────┘
+                          │
+              生成一个等长数组
+                          │
+        mapping_host = [0,0,0,1,1,1]
+        position     = [2,3,4,0,1,2]
+                          │
+                          ▼
+              每个输入 Token 的坐标
+                          │
+          ┌───────────────┴───────────────┐
+          │                               │
+          ▼                               ▼
+      (0,2)                           (1,0)
+      (0,3)                           (1,1)
+      (0,4)                           (1,2)
+          │                               │
+          └───────────────┬───────────────┘
+                          ▼
+                    page_table
+                          │
+                          │
+        page_table[table_idx, position]
+                          │
+                          ▼
+                    KV Cache
+                    物理地址
+
+'''
 def _make_input_tuple(batch: Batch, device: torch.device) -> Indice2D:
     mapping_host = torch.empty(len(batch.positions), dtype=torch.int64, pin_memory=True)
     offset = 0
@@ -300,9 +384,177 @@ def _make_input_tuple(batch: Batch, device: torch.device) -> Indice2D:
     return mapping_host.to(device, non_blocking=True), batch.positions.to(torch.int64)
 
 
+'''
+                    Request 级别
+                          │
+                          ▼
+                batch.reqs 中每个请求
+                          │
+        ┌─────────────────┴─────────────────┐
+        │                                   │
+        ▼                                   ▼
+      Req A                               Req B
+  table_idx = 0                       table_idx = 1
+  can_decode=True                     can_decode=True
+  device_len=5                        device_len=3
+        │                                   │
+        ▼                                   ▼
+     write_pos=5                         write_pos=3
+        └─────────────────┬─────────────────┘
+                          ▼
+                mapping = [0,1,...]
+                write_pos = [5,3,...]
+                          │
+                          ▼
+                Decode 阶段新 Token
+                          │
+                          ▼
+              page_table[table_idx, device_len]
+                          │
+                          ▼
+                    写入 KV Cache
+'''
+# pin_memory=True 的作用: 
+# - 普通 : CPU Tensor - CUDA 拷贝-> GPU Tensor
+# - Pinned memory, CPU Pinned Tensor - DMA --> GPU
+# CPU Scheduler -- 构造 --> CPU Tensor -- H2D --> GPU Kernel
+# 函数功能：把每个 Request 的 KV Cache 映射信息和 Decode KV 写入位置，从 CPU 侧整理成 GPU Kernel 可直接使用的两个向量。
 def _make_write_tuple(batch: Batch, device: torch.device) -> Indice2D:
     mapping_list = [req.table_idx for req in batch.reqs]
     mapping_host = torch.tensor(mapping_list, dtype=torch.int64, pin_memory=True)
+
+    # Q.??? 为什么非 Decode 请求写入 -1
+    # 当前 Request 没有一个有效的 Decode KV Cache 写入位置。
+    '''
+    req.device_len = 10
+    KV Cache:
+    位置:  0   1   2   ...   9    10
+           │   │   │        │     │
+           ▼   ▼   ▼        ▼     ▼
+           K   K   K        K    [新 K]
+           V   V   V        V    [新 V]
+                                   ▲
+                                   │
+                               write_pos = 10
+    '''
     write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]
     write_host = torch.tensor(write_list, dtype=torch.int64, pin_memory=True)
+
+    # .to(device)：把 Tensor 拷贝到 GPU，即：（CPU Pinned Memory --- HOST -> DEVICE ---> GPU Tensor)
     return mapping_host.to(device, non_blocking=True), write_host.to(device, non_blocking=True)
+
+'''
+_make_input_tuple：准备计算内容（吃什么 token）
+_make_positions：准备位置信息（token 在哪里）
+_make_write_tuple：准备 KV Cache 信息（数据存哪里）
+
+┌──────────────────────────────────────────────────────────────────────┐
+│                         Scheduler (CPU)                              │
+│                                                                      │
+│                         Batch.reqs                                   │
+│                                                                      │
+│     Request A                         Request B                      │
+│    (Prefill)                         (Decode)                        │
+│                                                                      │
+│ ┌─────────────────┐             ┌─────────────────┐                  │
+│ │ tokens           │             │ tokens           │                │
+│ │[101,205,300]     │             │[500,600,700,800] │                │
+│ │                  │             │                  │                │
+│ │extend_len=3      │             │device_len=4      │                │
+│ │can_decode=False  │             │can_decode=True   │                │
+│ │table_idx=10      │             │table_idx=20      │                │
+│ └────────┬────────┘             └────────┬────────┘                  │
+│          │                               │                           │
+│          └───────────────┬───────────────┘                           │
+│                          │                                           │
+│                          ▼                                           │
+│                                                                      │
+│ ┌──────────────────────────────────────────────────────────────────┐ │
+│ │                 _make_input_tuple()                              │ │
+│ │                                                                  │ │
+│ │  收集本次需要模型计算的 token                                      │ │
+│ │                                                                  │ │
+│ │  Prefill: [101,205,300]                                          │ │
+│ │  Decode : [800]                                                  │ │
+│ │                                                                  │ │
+│ │  input_ids = [101,205,300,800]                                   │ │
+│ └──────────────────────────┬───────────────────────────────────────┘ │
+│                             │                                        │
+│                             ▼                                        │
+│                                                                      │
+│ ┌──────────────────────────────────────────────────────────────────┐ │
+│ │                 _make_positions()                                │ │
+│ │                                                                  │ │
+│ │  生成 RoPE / Position Embedding 使用的位置                        │ │
+│ │                                                                  │ │
+│ │  Request A:                                                      │ │
+│ │      token: 101 205 300                                          │ │
+│ │      pos :    0   1   2                                          │ │
+│ │                                                                  │ │
+│ │  Request B:                                                      │ │
+│ │      token: 800                                                  │ │
+│ │      pos :    4                                                  │ │
+│ │                                                                  │ │
+│ │  position_ids=[0,1,2,4]                                          │ │
+│ └──────────────────────────┬───────────────────────────────────────┘ │
+│                             │                                        │
+│                             ▼                                        │
+│                                                                      │
+│ ┌──────────────────────────────────────────────────────────────────┐ │
+│ │                 _make_write_tuple()                              │ │
+│ │                                                                  │ │
+│ │  生成 KV Cache 地址映射和写入位置                                  │ │
+│ │                                                                  │ │
+│ │  mapping:                                                        │ │
+│ │     A.table_idx = 10                                             │ │
+│ │     B.table_idx = 20                                             │ │
+│ │                                                                  │ │
+│ │     mapping=[10,20]                                              │ │
+│ │                                                                  │ │
+│ │  write:                                                          │ │
+│ │     A.can_decode=False → -1                                      │ │
+│ │     B.device_len=4     → 4                                       │ │
+│ │                                                                  │ │
+│ │     write=[-1,4]                                                 │ │
+│ └──────────────────────────┬───────────────────────────────────────┘ │
+│                             │                                        │
+└─────────────────────────────┼────────────────────────────────────────┘
+                              │
+                              │ CPU Tensor
+                              │ pin_memory=True
+                              │ non_blocking=True
+                              ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                              GPU                                     │
+│                                                                      │
+│  input_ids                position_ids             mapping/write     │
+│                                                                      │
+│ [101,205,300,800]         [0,1,2,4]                 [10,20]          │
+│                                                     [-1,4]           │
+│       │                       │                       │              │
+│       ▼                       ▼                       ▼              │
+│                                                                      │
+│ ┌───────────┐        ┌──────────────┐        ┌──────────────────┐    │
+│ │Embedding  │        │ RoPE         │        │ KV Cache Manager │    │
+│ └─────┬─────┘        └──────┬───────┘        └────────┬─────────┘    │
+│       │                     │                         │              │
+│       └──────────────┬──────┘                         │              │
+│                      ▼                                │              │
+│                                                                      │
+│                 Transformer Layer                                    │
+│                      │                                               │
+│                      ▼                                               │
+│                 Attention Kernel                                     │
+│                                                                      │
+│             ┌────────┴────────┐                                      │
+│             │                 │                                      │
+│             ▼                 ▼                                      │
+│       Read KV Cache      Write KV Cache                              │
+│                                                                      │
+│       table_idx          write_pos                                   │
+│                                                                      │
+│       A → Block 10       Prefill                                     │
+│       B → Block 20       B 写 KV[4]                                  │
+│                                                                      │
+└──────────────────────────────────────────────────────────────────────┘
+'''

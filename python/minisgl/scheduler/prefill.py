@@ -50,11 +50,12 @@ class PrefillAdder:
         handle = self.cache_manager.match_req(req).cuda_handle
         cached_len = handle.cached_len
         # TODO: better estimate policy
-        extend_len = req.input_len - cached_len
-        estimated_len = extend_len + req.output_len
+        extend_len = req.input_len - cached_len         # prefill 阶段还需要计算的 token 数
+        estimated_len = extend_len + req.output_len     # 保存 kv_cache 还需要的 token slot 数
 
         if estimated_len + self.reserved_size > self.cache_manager.available_size:
             return None
+        
         self.cache_manager.lock(handle)
         if estimated_len + self.reserved_size > self.cache_manager.available_size:
             return self.cache_manager.unlock(handle)
@@ -63,7 +64,10 @@ class PrefillAdder:
         if cached_len > 0:  # NOTE: set the cached part
             device_ids = self.table_manager.token_pool[table_idx][:cached_len]
             page_entry = self.table_manager.page_table[table_idx][:cached_len]
+
+            # 把缓存命中的所有 token 拷贝到 token_pool 的第 table_idx 行的 [:cached_len] 范围
             device_ids.copy_(req.input_ids[:cached_len].pin_memory(), non_blocking=True)
+            # 把缓存命中的所有 slot id 拷贝到 page_table 的第 table_idx 行的 [:cached_len] 范围
             page_entry.copy_(handle.get_matched_indices())
 
         return handle, table_idx
@@ -75,16 +79,19 @@ class PrefillAdder:
         table_idx: int,
         cached_len: int,
     ) -> Req:
-        remain_len = pending_req.input_len - cached_len
-        chunk_size = min(self.token_budget, remain_len)
-        is_chunked = chunk_size < remain_len
-        CLS = ChunkedReq if is_chunked else Req
-        self.token_budget -= chunk_size
-        self.reserved_size += remain_len + pending_req.output_len
+        remain_len = pending_req.input_len - cached_len             # 这个请求还剩多少 Prompt 需要 Prefill。
+        chunk_size = min(self.token_budget, remain_len)             # 本轮实际允许 Prefill 多少 Token。
+        is_chunked = chunk_size < remain_len                        # 本轮是否无法一次 Prefill 完剩余 Prompt。
+        CLS = ChunkedReq if is_chunked else Req         
+        self.token_budget -= chunk_size                             # 整个调度批次还剩多少 Token 预算。
+        self.reserved_size += remain_len + pending_req.output_len   # 为这个请求未来完整生命周期预估需要预留多少 KV Cache 空间。
+
+        # 把本轮要计算的 token_ids 拷贝到 token_pool 的 table_idx 行的范围：[cached_len, cached_len + chunk_size]
         # NOTE: update the tokens ids only; new pages will be allocated in the scheduler
         _slice = slice(cached_len, cached_len + chunk_size)
         device_ids = self.table_manager.token_pool[table_idx, _slice]
         device_ids.copy_(pending_req.input_ids[_slice].pin_memory(), non_blocking=True)
+
         return CLS(
             input_ids=pending_req.input_ids[: cached_len + chunk_size],
             table_idx=table_idx,
@@ -99,6 +106,7 @@ class PrefillAdder:
         if self.token_budget <= 0:
             return None
 
+        # 在 if 条件判断中，同时完成赋值和判断
         if chunked_req := pending_req.chunked_req:
             return self._add_one_req(
                 pending_req=pending_req,
@@ -129,6 +137,7 @@ class PrefillManager:
     def add_one_req(self, req: UserMsg) -> None:
         self.pending_list.append(PendingReq(req.uid, req.input_ids, req.sampling_params))
 
+    # 调度：挑选出一批 prefill 请求来进行执行
     def schedule_next_batch(self, prefill_budget: int) -> Batch | None:
         if len(self.pending_list) == 0:
             return None
@@ -145,6 +154,8 @@ class PrefillManager:
         )
         reqs: List[Req] = []
         chunked_list: List[PendingReq] = []
+
+        # 从队头开始，逐个往 budget 里塞，塞不下就切一刀只做一部分，切完 budget 就停
         for pending_req in self.pending_list:               # 从队头逐个尝试
             if req := adder.try_add_one(pending_req):       # budget 够吗？显存够吗？
                 pending_req.chunked_req = None
@@ -154,6 +165,7 @@ class PrefillManager:
                 reqs.append(req)
             else:
                 break  # We cannot add more requests        # 资源用完 → 后面的下轮再来
+        
         if len(reqs) == 0:
             return None
 

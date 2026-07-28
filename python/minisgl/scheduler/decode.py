@@ -12,6 +12,8 @@ class DecodeManager:
     running_reqs: Set[Req] = field(default_factory=set)
 
     def filter_reqs(self, reqs: Iterable[Req]) -> None:
+        # union(reqs) - 把新请求(刚prefill完的)合入 running set;
+        # if req.can_decode 踢掉不该留的 (chunkedReq、已生成满 max_tokens 的请求)
         self.running_reqs = {req for req in self.running_reqs.union(reqs) if req.can_decode}
 
     def remove_req(self, req: Req) -> None:
@@ -26,6 +28,8 @@ class DecodeManager:
 
     @property
     def inflight_tokens(self) -> int:
+        # tokens_reserved: 页对其的最坏浪费（每个请求最后一页可能只用1个slot, 剩下的不能给别人）
+        # sum(req.remain_len): 所有 decode 请求如果都跑满 max_tokens，还需要多少 kv_slot
         tokens_reserved = (self.page_size - 1) * len(self.running_reqs)  # 1 page reserved
         return sum(req.remain_len for req in self.running_reqs) + tokens_reserved
 

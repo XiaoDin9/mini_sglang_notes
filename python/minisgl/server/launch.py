@@ -19,6 +19,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
 
     with torch.inference_mode():
         scheduler = Scheduler(args)
+        # CPU 端再做一次 barrier，确保所有 rank 都走到同一个点。
         scheduler.sync_all_ranks()                  # ← gloo barrier，等所有 rank 都构造完
 
         if args.tp_info.is_primary():               # ← 只有 rank 0 报 ready
@@ -44,7 +45,7 @@ def launch_server(run_shell: bool = False) -> None:
     server_args, run_shell = parse_args(sys.argv[1:], run_shell)         # ① CLI 解析
     logger = init_logger(__name__, "initializer")
 
-     # ② 定义启动后端的闭包
+    # ② 定义启动后端的闭包
     def start_subprocess() -> None:
         import multiprocessing as mp
 

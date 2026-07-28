@@ -61,6 +61,7 @@ class Req:
     def append_host(self, next_token: torch.Tensor) -> None:
         self.input_ids = torch.cat([self.input_ids, next_token])
 
+    # 当 remain_len 减到 0，表示请求结束
     @property
     def can_decode(self) -> bool:
         return self.remain_len > 0
@@ -82,7 +83,7 @@ class Batch:
     input_ids: torch.Tensor = field(init=False)             # 所有请求的 token 拼接在一起
     positions: torch.Tensor = field(init=False)             # 每个 token 的位置编码
     out_loc: torch.Tensor = field(init=False)               # KV 写到 cache 的哪些 slot
-    padded_reqs: List[Req] = field(init=False)              # CUDA Graph 补齐用（下面详解）
+    padded_reqs: List[Req] = field(init=False)              # CUDA Graph 补齐用（CUDA Graph 时,真实请求 + 占位请求）
     # this field should be set by attention backend
     attn_metadata: BaseAttnMetadata = field(init=False)     # 由 attention backend 填充
 
@@ -122,10 +123,10 @@ class Context:
     def forward_batch(self, batch: Batch):
         assert self._batch is None, "Nested forward_batch is not allowed"
         try:
-            self._batch = batch
-            yield
+            self._batch = batch     # 进入with时，把 batch 写上白板
+            yield                   # 我暂停，调用方你去干活吧 （model.forward() 在这里执行）
         finally:
-            self._batch = None
+            self._batch = None      # 退出with时: 不管成功还是出错，擦干净白板
 
 # 全局变量
 _GLOBAL_CTX: Context | None = None

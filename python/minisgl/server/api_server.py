@@ -95,7 +95,74 @@ class ModelList(BaseModel):
     object: str = "list"
     data: List[ModelCard] = Field(default_factory=list)
 
-
+'''
+┌────────────────────────────┐
+│       Client               │
+└──────────────┬─────────────┘
+               │
+               ▼
+      HTTP Streaming Request
+               │
+               ▼
+┌──────────────────────────────┐
+│ stream_with_cancellation()   │
+└──────────────┬───────────────┘
+               │
+               ▼
+       stream_generate(uid)
+               │
+               ▼
+       wait_for_ack(uid)
+               │
+               ▼
+       await event.wait()
+               │
+               │
+               │  等待
+               │
+               ▼
+         Listener 收到 ACK
+               │
+               ▼
+    ack_map[uid].append(ack)
+               │
+               ▼
+       event_map[uid].set()
+               │
+               ▼
+       wait_for_ack() 唤醒
+               │
+               ▼
+           yield ack
+               │
+               ▼
+       stream_generate()
+               │
+               ▼
+   "data: xxx\n".encode()
+               │
+               ▼
+stream_with_cancellation()
+               │
+               ▼
+    request.is_disconnected()
+               │
+               ├── False
+               │      │
+               │      ▼
+               │   yield chunk
+               │
+               └── True
+                      │
+                      ▼
+             CancelledError
+                      │
+                      ▼
+           abort_user(uid)
+                      │
+                      ▼
+            取消推理请求
+'''
 @dataclass
 class FrontendManager:
     config: ServerArgs
@@ -109,6 +176,7 @@ class FrontendManager:
     # key: uid, value: asyncio event object
     event_map: Dict[int, asyncio.Event] = field(default_factory=dict)
 
+    # 每个 HTTP 请求有唯一 uid；new_user() 注册一个 asyncio.Event
     def new_user(self) -> int:
         uid = self.uid_counter
         self.uid_counter += 1
@@ -116,12 +184,17 @@ class FrontendManager:
         self.event_map[uid] = asyncio.Event()
         return uid
 
+    '''
+    只有一个 listen() coroutine 在读 ZMQ。读到消息后，它按 uid 分发到对应的 Event。
+    这样不会出现“多个 handler 抢同一个 socket”的死锁。
+    '''
     async def listen(self):                         # ← 唯一的 PULL 消费者
         while True:
-            msg = await self.recv_tokenizer.get()
+            msg = await self.recv_tokenizer.get()   # 从 ZmqAsyncPullQueue 队列中获取一个数据
             for msg in _unwrap_msg(msg):
                 if msg.uid not in self.ack_map:     # ← 请求已 abort / 超时，丢弃
                     continue
+                
                 self.ack_map[msg.uid].append(msg)
                 self.event_map[msg.uid].set()
 
@@ -134,20 +207,33 @@ class FrontendManager:
 
     async def send_one(self, msg: BaseTokenizerMsg):
         self._create_listener_once()
-        await self.send_tokenizer.put(msg)
+        await self.send_tokenizer.put(msg)         # 把用户请求的 TokenizeMsg 添加到 ZmqAsyncPushQueue 队列
 
+    '''
+    async def
+    │
+    ├── await
+    │     └── 异步等待
+    │
+    └── yield
+            └── 异步地逐个产生数据
+    异步等待数据到来，然后逐个异步产生数据
+    '''
+    # 包含 yield 的函数会变成 生成器（generator），调用时不会立即执行，而是返回一个生成器对象，需要通过 next() 或迭代来触发执行
+    # http handler 用 wait_for_ack(uid) 消费自己那一份
     async def wait_for_ack(self, uid: int):
         event = self.event_map[uid]
 
         while True:
-            await event.wait()                      # ← 睡着等 listener 唤醒
+            await event.wait()      # ← 睡着等 listener 唤醒 (挂起、让出CPU，等待一个结果。)
             event.clear()
 
             pending = self.ack_map[uid]
             self.ack_map[uid] = []
             ack = None
             for ack in pending:
-                yield ack
+                yield ack           # 暂停函数，返回 ack，下次从这里继续
+
             if ack and ack.finished:
                 break
 
@@ -155,16 +241,20 @@ class FrontendManager:
         del self.event_map[uid]
 
     async def stream_generate(self, uid: int):
+        # async for: 异步遍历
         # 就可以不断获取 ACK。wait_for_ack(uid) 返回一个 "异步生成器对象"
         async for ack in self.wait_for_ack(uid):
-            yield f"data: {ack.incremental_output}\n".encode()
+            yield f"data: {ack.incremental_output}\n".encode()  # 暂停函数，返回编码后的数据，下次从这里继续
             if ack.finished:
                 break
+
         yield "data: [DONE]\n".encode()
         logger.debug("Finished streaming response for user %s", uid)
 
     async def stream_chat_completions(self, uid: int):
         first_chunk = True
+        # async for: 异步遍历
+        # 就可以不断获取 ACK。wait_for_ack(uid) 返回一个 "异步生成器对象"
         async for ack in self.wait_for_ack(uid):
             delta = {}
             if first_chunk:
@@ -178,7 +268,7 @@ class FrontendManager:
                 "object": "text_completion.chunk",
                 "choices": [{"delta": delta, "index": 0, "finish_reason": None}],
             }
-            yield f"data: {json.dumps(chunk)}\n\n".encode()
+            yield f"data: {json.dumps(chunk)}\n\n".encode() # 暂停函数，返回编码后的数据，下次从这里继续
 
             if ack.finished:
                 break
