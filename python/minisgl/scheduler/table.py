@@ -10,9 +10,13 @@ class TableManager:
     def __init__(self, max_running_reqs: int, page_table: torch.Tensor) -> None:
         self._max_running_reqs = max_running_reqs
         self._free_slots = list(range(max_running_reqs)) 
+
+        # 每一行存 "一个请求" 的所有 token 的k/v写入的 slot id 序列(物理地址)
         self.page_table = page_table
         # NOTE: dummy request also use this pool to get the input ids, so we need to
         # make sure the token pool is initialized with valid values (token_id = 0).
+
+        # 每一行存 "一个请求" 的 token 序列
         self.token_pool = torch.zeros_like(page_table, dtype=torch.int32)
 
     @property

@@ -49,9 +49,13 @@ class Scheduler(SchedulerIOMixin):
         self.engine = Engine(config)
 
         # use another stream to overlap metadata processing with computation
-        self.device = self.engine.device
-        self.stream = torch.cuda.Stream(device=self.device)
-        self.engine_stream_ctx = torch.cuda.stream(self.engine.stream)
+        # stream 是 GPU 上的一条指令队列，同一条 stream 上的操作按顺序执行，不同 stream 上的操作可以并行
+        self.device = self.engine.deivce
+
+        # scheduler stream (H2D拷贝(inputs_ids 拷贝 GPU)，page 分配等轻量GPU操作) - 轻活，几十微秒
+        self.stream = torch.cuda.Stream(device=self.device)  
+        # engine stream: forward 大 kernel(attention/矩阵乘/采样) - 重活，几十毫秒               
+        self.engine_stream_ctx = torch.cuda.stream(self.engine.stream)      # engine stream
         torch.cuda.set_stream(self.stream)
 
         # initialize other managers
@@ -130,8 +134,9 @@ class Scheduler(SchedulerIOMixin):
 
     # CPU 组完batch -> GPU 跑 forward -> CPU 干等 GPU 算完 -> 再处理结果
     def normal_loop(self) -> None:
-        # 如果 prefill/decode manager 都没运行时，就阻塞消息
+        # 如果 prefill/decode 的队列都为空（说明没有任务任务），直接阻塞等待，接收 msg
         blocking = not (self.prefill_manager.runnable or self.decode_manager.runnable)
+
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)                  # ① 收消息
 
@@ -147,7 +152,9 @@ class Scheduler(SchedulerIOMixin):
     def run_forever(self) -> NoReturn:
         if ENV.DISABLE_OVERLAP_SCHEDULING:
             with self.engine_stream_ctx:
-                self.engine.stream.wait_stream(self.stream)
+                # 等待scheduler stream 上的 copy 完成，才开始跑 forward
+                # - 不是CPU 侧的阻塞，是 GPU 侧的依赖标记
+                self.engine.stream.wait_stream(self.stream) 
                 while True:
                     self.normal_loop()              # 简单模式：串行
         else:
@@ -252,13 +259,21 @@ class Scheduler(SchedulerIOMixin):
         self.cache_manager.cache_req(req, finished=True)
 
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
+        # decode 时，如果能走 Graph 模式，需要凑齐对齐的 batch 请求数
         self.engine.graph_runner.pad_batch(batch)
+
         self.cache_manager.allocate_paged(batch.reqs)
+
         batch.positions = _make_positions(batch, self.device)
         input_mapping = _make_input_tuple(batch, self.device)       # (token_mapping, positions)
         write_mapping = _make_write_tuple(batch, self.device)       # (req_mapping, seq_lens or -1)
+
+        # batch.out_loc: 单步中每个 token 写入的 slot_id 
         batch.out_loc = self.engine.page_table[input_mapping]
+
+        # Q.???
         self.engine.attn_backend.prepare_metadata(batch)
+
         return ForwardInput(
             batch=batch,
             sample_args=self.engine.sampler.prepare(batch),
@@ -284,6 +299,7 @@ class Scheduler(SchedulerIOMixin):
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
 
         # 把请求送进 decode 集合，filter_reqs: 就是 prefill -> decode 的交接口
+        # 踢掉已结束的，留下还能跑的
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
 
@@ -333,6 +349,7 @@ def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
             out=indices_host[offset : offset + length],
         )
         offset += length
+    # CPU 内存拷贝数据到 GPU 内存
     return indices_host.to(device, non_blocking=True)
 
 
@@ -381,6 +398,7 @@ def _make_input_tuple(batch: Batch, device: torch.device) -> Indice2D:
         length = req.extend_len
         mapping_host[offset : offset + length].fill_(req.table_idx)
         offset += length
+    # CPU 内存拷贝数据到 GPU 内存
     return mapping_host.to(device, non_blocking=True), batch.positions.to(torch.int64)
 
 

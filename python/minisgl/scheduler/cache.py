@@ -20,7 +20,7 @@ class CacheManager:
         # the `_free_slots` may look like [0, 2, 4, 6, ...], and each slot represents a page.
         device = page_table.device
 
-        # 存 “页起始地址” 而不是 “页号”
+        # self.free_slots: 包含 num_pages 个值，每个值表示每个页起始 slot_id (存 “页起始地址” 而不是 “页号”)
         self.free_slots = torch.arange(num_pages, dtype=torch.int32, device=device) * page_size
         self.prefix_cache = create_prefix_cache(device=device, type=type)       # radix tree
         self.device = device
@@ -34,7 +34,7 @@ class CacheManager:
         assert input_len > 0, "Input length must be greater than 0."
         return self.prefix_cache.match_prefix(req.input_ids[: input_len - 1])
 
-    # 可用量 = 完全空闲的 slot + prefix cache 里可驱逐的节点。
+    # 物理总可用量 = 完全空闲的 slot + prefix cache 里可驱逐的节点。
     # 两部分都能拿来给新请求用——空闲的直接用，可驱逐的需要时驱逐后再用。
     @property
     def available_size(self) -> int:
@@ -46,6 +46,10 @@ class CacheManager:
     def unlock(self, handle: BaseCacheHandle) -> None:
         self.prefix_cache.lock_handle(handle, unlock=True)
 
+    '''
+    关键思路 ~ 攒一批统一操作 (减少 GPU 的交互次数)
+    * 先遍历所有请求算总共要多少 page -> 一次性从 free_slots 切走 -> 一次性写入 page_table 
+    '''
     def allocate_paged(self, reqs: List[Req]) -> None:
         # 第一步：算需要多少新 page
         needed_pages = 0
@@ -124,10 +128,13 @@ class CacheManager:
             del self._free  # ③ 删掉实例上的假 _free
             self.free_slots = torch.cat([self.free_slots] + lazy_free_list) # ④ 一次性合并
 
-    # 分配 needed_pages 个page
+    # 分配 needed_pgaes 个 page, 返回每一页的起始地址 (slot_id)
     def _allocate(self, needed_pages: int) -> torch.Tensor:
         if needed_pages > (free_pages := len(self.free_slots)):
             # free_slots 不够！向 prefix_cache 要
+            # 驱逐一些 "没人在用但还占着空间" 的缓存节点，把它们的 page 回收到 free_slots
+            # ref_count = 0 的节点 - 没有任何请求正在使用它的kv, 只是留着“以防后续请求能复用相同的前缀”，
+            #    真正空间紧张时，这些“预留”就得让路。
             evicted = self.prefix_cache.evict((needed_pages - free_pages) * self.page_size)
             self.free_slots = torch.cat([self.free_slots, evicted[:: self.page_size]])
             assert len(self.free_slots) >= needed_pages, "Eviction did not free enough space."
@@ -144,7 +151,7 @@ class CacheManager:
             # indices[start:end:step] 切片操作， eg: [0 1 2 3 4 5 6 7 8 9] => [0, 2, 4, 6, 8]
             self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
 
-    # 展开成 token 级地址, eg: pages: [0, 2, 4] 每个 + offset [0, 1] -> [0, 1, 2, 3, 4, 5]
+    # 把 pages 展开成 token 级地址 slot, eg: pages: [0, 2, 4] 每个 + offset [0, 1] -> [0, 1, 2, 3, 4, 5]
     def _page_to_token(self, pages: torch.Tensor) -> torch.Tensor:
         if self.page_size == 1:
             return pages
@@ -155,9 +162,10 @@ class CacheManager:
 
 
 '''
+把每个页的 slot_id 值写入到 page_table 对应的 table_idx 行里（每个请求分配一个行号）
 eg: 5 个 token, 分配了 3 个页
-allocated: [0, 1, 2, 3, 4, 5]
-allocation_info: [(0, 0, 3)]
+allocated: [0, 1, 2, 3, 4, 5]  <---- 给 token 分配的 slot id list
+allocation_info: [(0, 0, 3)]   <---- （req.table_idx, first_page, last_page）
 page_size = 2
 '''
 def _write_page_table(
