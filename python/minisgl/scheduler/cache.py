@@ -117,7 +117,7 @@ class CacheManager:
     @contextmanager
     def lazy_free_region(self):
         def lazy_free(indices: torch.Tensor) -> None:
-            lazy_free_list.append(indices[:: self.page_size])
+            lazy_free_list.append(indices[:: self.page_size])   # [start,end,step]
 
         # ① 在实例上塞一个"假的 _free"，遮住类上的"真 _free"
         lazy_free_list: List[torch.Tensor] = []
@@ -147,7 +147,7 @@ class CacheManager:
     # 释放 page
     def _free(self, indices: torch.Tensor) -> None:
         if len(indices) > 0:
-            # 真的释放：立刻 cat 到 free_slots（GPU 操作
+            # 真的释放：立刻 cat 到 free_slots（GPU 操作)
             # indices[start:end:step] 切片操作， eg: [0 1 2 3 4 5 6 7 8 9] => [0, 2, 4, 6, 8]
             self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
 

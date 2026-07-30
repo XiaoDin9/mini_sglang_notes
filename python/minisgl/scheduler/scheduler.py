@@ -54,6 +54,7 @@ class Scheduler(SchedulerIOMixin):
 
         # scheduler stream (H2D拷贝(inputs_ids 拷贝 GPU)，page 分配等轻量GPU操作) - 轻活，几十微秒
         self.stream = torch.cuda.Stream(device=self.device)  
+
         # engine stream: forward 大 kernel(attention/矩阵乘/采样) - 重活，几十毫秒               
         self.engine_stream_ctx = torch.cuda.stream(self.engine.stream)      # engine stream
         torch.cuda.set_stream(self.stream)
@@ -87,7 +88,6 @@ class Scheduler(SchedulerIOMixin):
     def overlap_loop(self, last_data: ForwardData | None) -> ForwardData | None:
         """
         The main loop of overlapping scheduling and execution.
-
         It will overlap the execution of current batch and processing of last batch's results,
         which can effectively hide CPU latency and improve GPU utilization.
         """
@@ -187,11 +187,10 @@ class Scheduler(SchedulerIOMixin):
 
                 # ═══ req_B 和 req_C 走到这里 ═══
                 next_token = next_tokens_cpu[i]
-                req.append_host(next_token.unsqueeze(0))    # 把新 token 追加到 req.input_ids
+                req.append_host(next_token.unsqueeze(0))   # 把新 token 追加到 req.input_ids
 
                 next_token = int(next_token.item())
                 finished = not req.can_decode
-
                 if not req.sampling_params.ignore_eos:
                     finished |= next_token == self.eos_token_id
 
@@ -255,8 +254,8 @@ class Scheduler(SchedulerIOMixin):
             raise NotImplementedError
 
     def _free_req_resources(self, req: Req) -> None:
-        self.table_manager.free(req.table_idx)
-        self.cache_manager.cache_req(req, finished=True)
+        self.table_manager.free(req.table_idx)              # 请求结束后，释放行号
+        self.cache_manager.cache_req(req, finished=True)    # 结束后，释放给它分配的 slot 物理空间
 
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
         # decode 时，如果能走 Graph 模式，需要凑齐对齐的 batch 请求数
